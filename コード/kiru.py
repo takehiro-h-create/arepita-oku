@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""台本json(授業の台本の形) → 場面(scenes)に切る。AIは使わない（機械で切る）。
+"""台本json(データ担当チームの形) → 場面(scenes)に切る。AIは使わない（機械で切る）。
 使い方: python3 kiru.py 台本.json > scenes.json
 場面 = 台本の「場面番号」が同じ行のまとまり。scene_id = <lesson_id>#<場面番号>"""
 import json, sys
@@ -8,7 +8,7 @@ def sec(t):
     m, s = t.split(":"); return int(m) * 60 + int(s)
 
 def kiru_honma(d):
-    """二次関数版の台本（場面[]・行[]・場面番号=S01…）を場面に切る。"""
+    """データ担当チーム二次関数版の台本（場面[]・行[]・場面番号=S01…）を場面に切る。"""
     lid = d["lesson_id"]; out = []
     for sc in d["場面"]:
         n = sc["場面番号"]
@@ -20,7 +20,7 @@ def kiru_honma(d):
         out.append({"scene_id": f"{lid}#{n}", "lesson_id": lid, "見出し": sc.get("見出し"),
                     "t_start": sec(sc["始め"]), "t_end": sec(sc["終わり"]),
                     "lines": [{"行ID": l["行ID"], "t": sec(l["t"]), "text": l["言葉"], "who": l["話す人"],
-                               "指す": l.get("指す"), "印": l.get("印", [])} for l in lines],
+                               "指す": l.get("指す"), "印": l.get("印", []), "表示": l.get("表示")} for l in lines],
                     "board": board, "problems": [sc["問題"]] if sc.get("問題") else []})
     return out
 
@@ -46,3 +46,10 @@ def kiru(d):
 
 if __name__ == "__main__":
     print(json.dumps(kiru(json.load(open(sys.argv[1], encoding="utf-8"))), ensure_ascii=False, indent=1))
+
+
+def kiru_cards(d, lesson_id=None, marks=None, board_events=None):
+    """場面（kiru の結果）に加え、3段のカード（場面／説明のかたまり／一歩）も返す。kiru() 自体は変えない。"""
+    import bunrui
+    scenes = kiru(d)
+    return scenes, bunrui.build_cards(d, scenes, marks, board_events, lesson_id=lesson_id)

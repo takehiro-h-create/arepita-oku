@@ -6,7 +6,7 @@
 
 ## 5分で動かす
 
-必要なもの：Python 3.9以上、`ffmpeg`（声を使うときだけ：Macは `brew install ffmpeg`、Ubuntuは `sudo apt install ffmpeg`）。
+必要なもの：Python 3.9以上、`ffmpeg`（声を使うとき・長い授業の区切りの試験に：Macは `brew install ffmpeg`、Ubuntuは `sudo apt install ffmpeg`。無ければその試験だけ飛ばします）。
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate     # Windowsは .venv\Scripts\activate
@@ -49,19 +49,48 @@ curl -s -X POST 127.0.0.1:8741/lesson_audio -F lesson_id=L-MY-0001 -F 年=今年
 ### 試験を1本で回す
 ```bash
 python3 試験.py            # または  make test
-python3 試験.py --質問数 5  # 5問だけ
+python3 試験.py --質問数 5  # 30問のうち5問だけ
+python3 試験_部品.py        # ③だけ（部品の試験・数秒）
 ```
-出るもの：
+出るもの（**鍵なしで最後まで通ります**）：
 1. **30問の数字**：配る答えに残った根拠の無い文（0であるべき）／門番が落とした文／「まだ無い」と言えた数／探し落とし・去年今年の取り違え／当てはめ問題の正解。
 2. **授業2分の比較**：合成音の先生の声を文字にして台本と比べた一致率（読み直しの層の前→後）。鍵があれば AmiVoice へ約120秒を **1回だけ** 送る。無ければ `見本データ/保存済みの返し/` を使う（送信なし）。
+3. **部品の試験（③・30項目）**：下の表の部品を、架空データで1つずつ動かす（`✓` が並びます）。
 
 > **試し口のとき①の数字はAIの質ではありません**（配線の確認です）。答えの質は、`ANTHROPIC_API_KEY` か `claude` で測ってください。AIの返しは毎回少し変わるので、数字は±数問ぶれます。
 
+## 鍵なしで何が動き、鍵ありで何が動くか
+| 部品 | 鍵なし（この試験で動く） | 鍵あり（`ANTHROPIC_API_KEY` か `claude`／`AMIVOICE_APPKEY`） |
+|---|---|---|
+| 式に戻す（`shiki_hyouki.py`・`shiki_jissei.py`・`yomi.py`） | 規則だけで「x マイナス 2 の二乗」→`(x−2)²`、AmiVoiceの実際の返り（`Xの事情`）→`x²`。`POST /shiki_kakunin` | 規則で直らない文だけAIで直す（`ai=True`） |
+| クセ帳・聞き取り校正係（`kikichigai.py`・`kosei.py`） | 先生が直した聞き違いを覚えて次から直す（先生ごと） | 迷った語だけAIが「ここは『二乗』？」と聞く |
+| カードの裏・一歩カード（`bunrui.py`・`cards.py`） | 機械で3段のカードと「計算の一歩」（前の式→後の式・操作）を作る | 種類が機械とAIで割れたものだけAIが決める |
+| 質問の種類で探す（`bunrui.hiku`・`seichou.py`） | 式で引く・言葉で引く（先生の原文と声の区間を返す） | 答えを作るAI |
+| 門番5段（`monban.py`・`pipeline.py`） | 機械の確認・計算（sympy）・先生の言葉との照合・一歩の飛ばしを先生の原文で補う | 門番AI・別会社AI（Codex 等・手元に入れた時だけ）、答えを作るAI |
+| 板書を読む係（`ita_yomu.py`・`board.py`） | 線を時間で区切る・画像に描く・声と板書の突き合わせ・`type:point`（指す）の受け取り・AIが直した所の一覧と1タップで戻す（`/naoshi`） | 画像から式・図を読む（`claude` の画像読み）、食い違いの判断 |
+| ちがうかも（`POST/GET /chigau_kamo`・`/chigau_kamo/torikeshi`） | 生徒の一押しを記録し、取り消せる（AIは何も直さない） | － |
+| 長い授業（`jugyo_koe.py`・`koe.py`） | 無音の所で45秒以内に区切る・`code=o`（確かさ不足）の区間は飛ばす・円の止め・声を先に保存 | 実際にAmiVoiceへ送る |
+| 声・画面のまわり（`server.py`・`tsunagi.py`） | 取り込みの最後のつなぎ（カードの裏→板書の読み取り→図）。`/shashin`・`/lesson_board` | － |
+
+## 記事のどの山場がどのファイルか
+| 記事 | 内容 | ファイル（`コード/`） |
+|---|---|---|
+| 山場① 同じ時計の授業索引 | 単語の時刻で場面・行を結ぶ | `jugyo_koe.py`・`kiru.py`・`pipeline.py` |
+| 山場② 耳を鍛える | 先生ごとのクセ帳・聞き取り校正係 | `kikichigai.py`・`kosei.py` |
+| 山場③ 目を足す（耳と目の突き合わせ） | 板書の線を読み、声と答え合わせ、AIが直して印、1タップで戻す | `ita_yomu.py`・`board.py`（`point`）・`tsunagi.py` |
+| 山場④ 声を式に戻す | 話し言葉→式、AmiVoiceの返り方への対応 | `shiki_hyouki.py`・`shiki_jissei.py`・`yomi.py` |
+| 山場⑤ カードの裏を持つ授業索引 | 3段のカード・種類・一歩カード | `bunrui.py`・`cards.py` |
+| 山場⑥ 「なんでこの式？」を一歩に落とす検索 | 式で引く・質問の言い方で種類を変える | `bunrui.py`（`hiku`）・`seichou.py`・`server.py`（`/ask`） |
+| 山場⑦ 一文ずつの根拠IDと二重の門番 | 計算・言葉・別会社AI・一歩の補い | `monban.py`・`pipeline.py` |
+| そのほか | 長い授業45秒・円の止め・声を先に保存・ちがうかも・写真 | `jugyo_koe.py`・`koe.py`・`server.py` |
+
 ## 中身
-- `コード/` … `server.py`（受け口）／`kiru.py`（場面に切る・機械）／`pipeline.py`（教え帳・答える・門番）／`ai.py`（AIの3つの口）／`koe.py`・`jugyo_koe.py`（AmiVoice）／`yomi.py`（読み直しの層：声で「イコール」と聞こえた所を式の記号に直す、規則は `読み直し規則.csv`）／`kazoeru.py`（数え方）／`cards.py`（質問カードと保護者レポート）
-- `見本データ/` … 架空の台本（今年・去年）、質問30問、合成音、保存済みの返し
+- `コード/` … 上の表のとおり。`server.py`（受け口）／`ai.py`（AIの3つの口）／`kazoeru.py`（数え方）。
+- `見本データ/` … 架空の台本（今年・去年）、質問30問、合成音、保存済みの返し。**実在の先生・生徒・声・板書は入っていません。**
+- `試験.py`（全部）・`試験_部品.py`（部品だけ）
 - 範囲：ローカルで動かす実験用。認証は無く、127.0.0.1にだけ待ち受けます（そのまま外に出さないでください）。
 
 ## 注意
-- AmiVoice：記録を残さない入口（`/v1/nolog/recognize`）を使います。無料枠は月60分。上限は環境変数 `ARE_AMIVOICE_MAX`（秒・既定2400）。
-- 試験 `kazoeru.py` は `測定/` に結果を書きます。
+- AmiVoice：記録を残さない入口（`/v1/nolog/recognize`）を使います。無料枠は月60分。送る前に、無料の3600秒を超えた分を1秒0.05円で数え、1万円の手前で止めます（`ARE_AMIVOICE_MAX`＝秒の上限は試験用の追加の止め）。
+- 板書を読む係の「画像→式」は手元の `claude`（Claude Code）が要ります。無い環境では、読み取りを外から渡す形（試験）で動きます。
+- 試験 `kazoeru.py` は `測定/` に結果を、サーバーは `データ/` に授業・クセ帳などを書きます（どちらも git には入りません）。

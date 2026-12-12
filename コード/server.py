@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""あれピタ奥のローカルHTTP受け口（約束v0 (3)の形で返す）。127.0.0.1:8741 だけ。
-POST /lesson  台本json(授業の台本の形)を渡す → 保存・場面に切る・教え帳を作る
+"""あれピタ奥のローカルHTTP受け口（約束v0 (3)の形で返す）。127.0.0.1:8790 だけ。
+POST /lesson  台本json(データ担当チームの形)を渡す → 保存・場面に切る・教え帳を作る
 POST /ask     {student_id,text,asked_at,lesson_hint} → {sentences,scenes,voice_url,card}
 GET  /health  GET /voice/<id>.m4a
 起動: python3 server.py   （AIは ai.py=claude -p。呼ぶたび 呼び出し記録.jsonl に残る）"""
-import json, os, re, sys, time, subprocess, uuid, glob
+import json, os, re, sys, time, subprocess, uuid, glob, shutil
 from flask import Flask, request, jsonify, send_from_directory
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kiru import kiru
@@ -18,7 +18,7 @@ app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024   # 音声(16MBまで)と板
 import koe
 from koe import bp as koe_bp
 app.register_blueprint(koe_bp)
-import cards
+import cards, seichou
 
 def load_all():
     L = []
@@ -88,7 +88,20 @@ def register(d):
     json.dump(scenes, open(os.path.join(dirp, "scenes.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     json.dump(nb, open(os.path.join(dirp, "notebook.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     json.dump(d, open(os.path.join(dirp, "lesson.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)  # 最後に書く＝登録完了の印
-    return {"lesson_id": lid, "scenes": len(scenes), "notebook_items": len(nb), "sec": rec["sec"]}
+    try:
+        mp = os.path.join(ITA_MACHI, lid + ".ita.jsonl")
+        if os.path.exists(mp):
+            with open(mp, "rb") as a_, open(os.path.join(dirp, "ita.jsonl"), "ab") as b_: shutil.copyfileobj(a_, b_)
+            os.replace(mp, mp + ".写し済み")
+    except Exception: pass
+    hy = None
+    try:                                  # 先生の声を式で見せる「表示」を足す（取り込みの最後・失敗しても取り込みは成功のまま）
+        import shiki_hyouki; shiki_hyouki.DATA = DATA; hy = shiki_hyouki.apply_lesson(lid, ai=False)
+    except Exception as e: hy = {"error": type(e).__name__ + ": " + str(e)[:120]}
+    try:
+        import tsunagi; tsunagi.start(lid, DATA)          # カードの裏(一歩カード)・板書の線の読み取り・図を、裏で作る（失敗しても取り込みは成功のまま・結果は 取り込み記録.json）
+    except Exception: pass
+    return {"lesson_id": lid, "scenes": len(scenes), "notebook_items": len(nb), "sec": rec["sec"], "表示": ({"表示を足した行": len(hy)} if isinstance(hy, dict) and "error" not in hy else hy)}
 
 @app.post("/lesson")
 def lesson():
@@ -96,25 +109,74 @@ def lesson():
     if "lesson_id" not in d: d["lesson_id"] = "L-" + str(d["id"]).upper(); d.setdefault("teacher_id", d.get("先生"))
     return register(d)
 
+def _koe_detail(e, key=""):
+    """文字起こし失敗の中身：AmiVoiceのHTTP番号・理由・本文の頭（400字まで・鍵は伏せる）。"""
+    import urllib.error
+    parts = [type(e).__name__]
+    if isinstance(e, urllib.error.HTTPError):
+        parts.append(f"HTTP {e.code} {e.reason}")
+        try: parts.append("本文: " + e.read().decode("utf-8", "replace")[:300])
+        except Exception: pass
+    else: parts.append(str(e))
+    out = " ／ ".join(x for x in parts if x)
+    if key: out = out.replace(key, "***")
+    return out[:400]
+
+SHASHIN_UKE = os.environ.get("ARE_SHASHIN_UKE") or os.path.join(ROOT, "データ", "写真の受け口")
+SHASHIN_MAX = 20 * 1024 * 1024
+
+@app.post("/shashin")
+def shashin():
+    """板の写真を受ける。multipart: file(必須・jpg/png/heic・20MBまで)・name(先生 か 生徒)・lesson_id(任意)。
+    lesson_id あり→ データ/写真/<lesson_id>/<ミリ秒>_<name>.<拡張子>（上書きしない）／なし→ 写真の受け口/<name>.<拡張子>（同名は .bak-日時 へ移す）。"""
+    f = request.files.get("file"); name = request.form.get("name", "").strip(); lid = request.form.get("lesson_id", "").strip()
+    if not f: return {"error": "file がありません"}, 400
+    if name not in ("先生", "生徒"): return {"error": "name は 先生 か 生徒 だけ"}, 400
+    if lid and not re.fullmatch(r"L-[A-Za-z0-9\-]{1,60}", lid): return {"error": "lesson_id は L- で始まる英数字とハイフンだけ"}, 400
+    data = f.read(SHASHIN_MAX + 1)
+    if len(data) > SHASHIN_MAX: return {"error": "20MBまでです"}, 413
+    if data[:3] == b"\xff\xd8\xff": ext = "jpg"
+    elif data[:8] == b"\x89PNG\r\n\x1a\n": ext = "png"
+    elif data[4:8] == b"ftyp" and data[8:12] in (b"heic", b"heix", b"mif1", b"msf1", b"heim", b"heis", b"hevc"): ext = "heic"
+    else: return {"error": "jpg / png / heic だけ受けます"}, 415
+    ms = int(time.time() * 1000)
+    if lid:
+        d = os.path.join(DATA, "..", "写真", lid); os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"{ms}_{name}.{ext}"); k = 0
+        while os.path.exists(path): k += 1; path = os.path.join(d, f"{ms}_{name}_{k}.{ext}")
+    else:
+        d = SHASHIN_UKE; os.makedirs(d, exist_ok=True); path = os.path.join(d, f"{name}.{ext}")
+        if os.path.exists(path): shutil.move(path, path + ".bak-" + time.strftime("%Y%m%d_%H%M%S"))
+    with open(path, "xb") as out: out.write(data)
+    return {"ok": True, "path": os.path.normpath(path), "bytes": len(data)}
+
 @app.post("/lesson_audio")
 def lesson_audio():
     """授業の音声(先生の声) → AmiVoice → 時刻つき文字 → 台本 → 場面 → 教え帳。
     multipart: audio(必須), lesson_id(必須・新しい名前), 年, 先生, profileWords。既にある lesson_id は上書きしない(409)。"""
     import tempfile, jugyo_koe
     f = request.files.get("audio"); lid = request.form.get("lesson_id", "").strip()
-    if not f or not lid: return {"error": "audio と lesson_id が要ります"}, 400
+    if not lid or not (f or request.form.get("再開")): return {"error": "audio と lesson_id が要ります（保存済みの声を文字にし直すときは 再開=1 と lesson_id だけ）"}, 400
     if not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", lid): return {"error": "lesson_id は英数字と-_だけ(40字まで)"}, 400
     if os.path.exists(os.path.join(DATA, lid)): return {"error": "その lesson_id は既にあります(上書きしません)"}, 409
+    machi = os.path.join(ROOT, "データ", "授業の声_待ち"); os.makedirs(machi, exist_ok=True)
+    if f:       # 届いた声は、文字にする前に必ず消えない場所へ（上限超え・AmiVoice失敗でも残る）
+        ext = os.path.splitext(f.filename or "")[1].lower()[:6] or ".bin"
+        saved = os.path.join(machi, f"{lid}_{time.strftime('%Y%m%d_%H%M%S')}{ext}"); f.save(saved)
+    else:
+        cand = sorted(x for x in os.listdir(machi) if x.startswith(lid + "_"))
+        if not cand: return {"error": "その lesson_id で保存された声がありません"}, 404
+        saved = os.path.join(machi, cand[-1])
     key = koe._appkey()
-    if not key: return {"error": "AmiVoiceの鍵がまだ入っていません", "mock": True}, 503
-    tmp = os.path.join(tempfile.mkdtemp(), "in.bin"); f.save(tmp)
+    if not key: return {"error": "AmiVoiceの鍵がまだ入っていません", "mock": True, "保存した": saved}, 503
+    tmp = saved
     diar = request.form.get("話者分離", request.form.get("speakers", "")).lower() in ("1", "true", "yes")
     try:
-        if diar: utts, sent = jugyo_koe.transcribe_diarized(tmp, key, request.form.get("profileWords", ""))
-        else: utts, sent = jugyo_koe.transcribe(tmp, key, request.form.get("profileWords", ""), float(os.environ.get("ARE_AMIVOICE_MAX", "2400")))
-    except RuntimeError as e: return {"error": str(e)}, 502
-    except Exception as e: return {"error": "文字起こしに失敗: " + type(e).__name__}, 502
-    if not utts: return {"error": "声が文字になりませんでした"}, 422
+        if diar: utts, sent = jugyo_koe.transcribe_diarized(tmp, key, request.form.get("profileWords", ""), teacher=request.form.get("先生", ""))
+        else: utts, sent = jugyo_koe.transcribe(tmp, key, request.form.get("profileWords", ""), float(os.environ.get("ARE_AMIVOICE_MAX", "1e12")), teacher=request.form.get("先生", ""))
+    except RuntimeError as e: return {"error": str(e), "detail": _koe_detail(e, key), "保存した": saved, "文字にするのは": "秒数の上限を足してから。同じ口に 再開=1 と lesson_id を送ると、保存した声を文字にし直します"}, 502
+    except Exception as e: return {"error": "文字起こしに失敗: " + type(e).__name__, "detail": _koe_detail(e, key), "保存した": saved, "文字にするのは": "直ってから。同じ口に 再開=1 と lesson_id を送ると文字にし直します"}, 502
+    if not utts: return {"error": "声が文字になりませんでした", "保存した": saved}, 422
     roles = {}
     if diar:                                                      # 話者分離：先生=一番長く話した人(仮)・ほかは生徒1,2,…（名前は声から特定しない）
         roles = jugyo_koe.assign_roles(utts)
@@ -210,11 +272,11 @@ def lesson_board():
 
 GAMEN = os.environ.get("ARE_GAMEN") or os.path.join(ROOT, "画面公開")          # /gamen/ で配る画面一式の置き場
 GAMEN_OK = {".html", ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".json", ".txt", ".m4a", ".mp3", ".wav", ".woff", ".woff2"}
-GAMEN_SENDERS = {x.strip() for x in os.environ.get("ARE_GAMEN_SENDERS", "").split(",") if x.strip()}   # 送れるのは ARE_GAMEN_SENDERS に書いた住所だけ
+GAMEN_SENDERS = {x.strip() for x in os.environ.get("ARE_GAMEN_SENDERS", "127.0.0.1").split(",") if x.strip()}   # 送れるのは画面担当者のMacだけ
 
 @app.post("/gamen_zip")
 def gamen_zip():
-    """画面一式(zip)を受け取り /gamen/ で配る。送れるのは ARE_GAMEN_SENDERS に書いた住所だけ。中身は html/js/css/画像/json/音声だけ。
+    """画面一式(zip)を受け取り /gamen/ で配る。送れるのは画面担当者のMacだけ。中身は html/js/css/画像/json/音声だけ。
     送るたびに前の版は 画面公開.bak-日時/ に残す。zip(multipart の file か、本体そのまま)・100MBまで・200ファイルまで。"""
     import zipfile, io, shutil, tempfile
     if client_ip() not in GAMEN_SENDERS: return {"error": "この端末は画面を送れません"}, 403
@@ -252,13 +314,43 @@ def gamen(f="index.html"):
     if not os.path.isdir(GAMEN): return {"error": "画面がまだ送られていません"}, 404
     return send_from_directory(GAMEN, f)
 
-# ---- 授業中の教室：先生と生徒のiPadの間で線(出来事)を受け渡す（画面側のサーバーと同じ形を奥の根元へ）----
+# ---- 授業中の教室：先生と生徒のiPadの間で線(出来事)を受け渡す（画面側Macの gamen_server.py と同じ形を奥の根元へ）----
 import threading
 KYO_LOCK = threading.Condition(); KYO = {"seq": 0, "items": []}      # seq は減らない。出来事は {seq, type, ...}
 KYO_MAX_ITEMS = 50000; KYO_MAX_ITEM_BYTES = 256 * 1024
 KYOUZAI = os.environ.get("ARE_KYOUZAI") or os.path.join(ROOT, "データ", "教材")   # /gamen_zip で画面を入れ替えても消えない場所
 KZ_OK = {".jpg": lambda d: d[:3] == b"\xff\xd8\xff", ".jpeg": lambda d: d[:3] == b"\xff\xd8\xff", ".png": lambda d: d[:4] == b"\x89PNG",
          ".pdf": lambda d: d[:4] == b"%PDF", ".webp": lambda d: d[:4] == b"RIFF" and d[8:12] == b"WEBP", ".heic": lambda d: d[4:8] == b"ftyp"}   # 拡張子と中身の頭の印が合う物だけ
+
+ITA_MACHI = os.path.join(ROOT, "データ", "授業の線_待ち"); ITA_ACTIVE = os.path.join(ITA_MACHI, "_いまの授業.json")
+
+def _ita_active():
+    if "active" not in KYO:
+        try: KYO["active"] = json.load(open(ITA_ACTIVE, encoding="utf-8"))
+        except Exception: KYO["active"] = None
+    return KYO["active"]
+
+def ita_path(lid):
+    """授業が登録済みなら その授業のフォルダの ita.jsonl、まだなら 授業の線_待ち/（登録するとき register が授業のフォルダへ写す）。"""
+    d = os.path.join(DATA, lid)
+    if os.path.isdir(d): return os.path.join(d, "ita.jsonl")
+    os.makedirs(ITA_MACHI, exist_ok=True); return os.path.join(ITA_MACHI, lid + ".ita.jsonl")
+
+def ita_log(e):
+    """授業開始(kaishi)〜授業終わり(owari)の出来事を、声と同じ0秒からの秒 t を付けて1件1行で追記（消した出来事も残す）。lock 内で呼ぶ。"""
+    now = time.time(); a = _ita_active()
+    if e.get("type") == "kaishi" and re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", str(e.get("lesson_id") or "")):
+        a = KYO["active"] = {"lesson_id": e["lesson_id"], "t0": now}; os.makedirs(ITA_MACHI, exist_ok=True)
+        json.dump(a, open(ITA_ACTIVE, "w", encoding="utf-8"))
+    if not a: return
+    line = dict(e, t=round(now - a["t0"], 2)) if "t" not in e or e.get("type") != "stroke" else dict(e, 受けた秒=round(now - a["t0"], 2))
+    try:
+        with open(ita_path(a["lesson_id"]), "a", encoding="utf-8") as f: f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except Exception as ex: print("ita_log失敗", type(ex).__name__, file=sys.stderr)
+    if e.get("type") == "owari":
+        KYO["active"] = None
+        try: os.remove(ITA_ACTIVE)
+        except OSError: pass
 
 @app.post("/kyoushitsu/ita")
 def kyo_post():
@@ -267,7 +359,13 @@ def kyo_post():
     if len(json.dumps(e, ensure_ascii=False)) > KYO_MAX_ITEM_BYTES: return {"error": "1件が大きすぎます(256KBまで)"}, 413
     with KYO_LOCK:
         if len(KYO["items"]) >= KYO_MAX_ITEMS: return {"error": "出来事が多すぎます(resetしてください)"}, 429
-        KYO["seq"] += 1; e["seq"] = KYO["seq"]; KYO["items"].append(e); KYO_LOCK.notify_all()
+        # 奥でも止める（12/11 画面担当チーム）：①erase は、その線を書いた人（stroke の by）と同じ by のときだけ ②clear（全消し）は先生(by=先生)だけ
+        if e.get("type") == "erase":
+            author = KYO.setdefault("by", {}).get(e.get("target"))
+            if author is not None and e.get("by") != author: return {"error": "その線は書いた人しか消せません"}, 403
+        if e.get("type") == "clear" and e.get("by") != "先生": return {"error": "全消しは先生だけです"}, 403
+        if e.get("type") == "stroke" and e.get("id") is not None: KYO.setdefault("by", {})[e["id"]] = e.get("by")
+        KYO["seq"] += 1; e["seq"] = KYO["seq"]; KYO["items"].append(e); ita_log(e); KYO_LOCK.notify_all()
         return {"seq": KYO["seq"]}
 
 @app.get("/kyoushitsu/ita")
@@ -282,7 +380,7 @@ def kyo_get():
 @app.post("/kyoushitsu/reset")
 def kyo_reset():
     with KYO_LOCK:
-        KYO["seq"] += 1; KYO["items"] = [{"seq": KYO["seq"], "type": "reset"}]; KYO_LOCK.notify_all()
+        KYO["seq"] += 1; KYO["items"] = [{"seq": KYO["seq"], "type": "reset"}]; KYO["by"] = {}; KYO_LOCK.notify_all()
         return {"seq": KYO["seq"]}
 
 @app.post("/kyoushitsu/kyouzai")
@@ -312,7 +410,7 @@ def ipad_info(lid, sid):
 def say(text):
     vid = uuid.uuid4().hex[:10]; aiff = os.path.join(VOICE, vid + ".aiff"); m4a = os.path.join(VOICE, vid + ".m4a")
     try:
-        subprocess.run(["say", "-v", "Kyoko", "-o", aiff, text], check=True, timeout=30)
+        subprocess.run(["say", "-v", "Kyoko", "-o", aiff, yomikae(text)], check=True, timeout=30)
         subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", aiff, m4a], check=True, timeout=30)
         os.remove(aiff); return f"/voice/{vid}.m4a"
     except Exception:
@@ -332,13 +430,87 @@ def final_board(board):
     return out
 
 cards.register_report(DATA); app.register_blueprint(cards.bp)
+import mailer, kikichigai, kosei, monban
+app.register_blueprint(kikichigai.bp); app.register_blueprint(kosei.bp); app.register_blueprint(monban.bp)
+try:
+    import bunrui; bunrui.DATA = DATA
+except Exception: pass
+mailer.init(DATA, cards.register_report.get_report, cards.register_report.get_teaching); app.register_blueprint(mailer.bp)
+seichou.init(DATA, load_all); app.register_blueprint(seichou.bp)
+
+_YOMI = {"mt": None, "rows": []}
+def yomikae(text):
+    """声で読む前の読み替え：データ/読み替え表.tsv（語<タブ>読み）。答えの声と場面の声の両方にかける。表を変えたら次の読み上げから効く（作り置きの声は文字が変われば作り直す）。"""
+    path = os.path.join(DATA, "..", "読み替え表.tsv")
+    try: mt = os.path.getmtime(path)
+    except OSError: return text
+    if _YOMI["mt"] != mt:
+        rows = []
+        for l in open(path, encoding="utf-8"):
+            if l.startswith("#") or "\t" not in l: continue
+            a, b = l.rstrip("\n").split("\t", 1)
+            if a.strip(): rows.append((a.strip(), b.strip()))
+        _YOMI["rows"] = sorted(rows, key=lambda r: -len(r[0])); _YOMI["mt"] = mt
+    for a, b in _YOMI["rows"]: text = text.replace(a, b)
+    return yomi_kimari(text)
+
+# 表の1行では効かない形の「決まり」（say の前）。iPad実機で聞いた読み間違い：x²を読まない／x が「ウップス」／座標(2,1)が「ニジュウイチ」／{ } を飛ばす
+_HIRA = {"0": "れい", "1": "いち", "2": "に", "3": "さん", "4": "よん", "5": "ご", "6": "ろく", "7": "なな", "8": "はち", "9": "きゅう"}
+_LET = {"a": "エー", "b": "ビー", "c": "シー", "d": "ディー", "e": "イー", "f": "エフ", "g": "ジー", "h": "エイチ", "i": "アイ", "j": "ジェー", "k": "ケー",
+        "l": "エル", "m": "エム", "n": "エヌ", "o": "オー", "p": "ピー", "q": "キュー", "r": "アール", "s": "エス", "t": "ティー", "u": "ユー",
+        "v": "ブイ", "w": "ダブリュー", "x": "えっくす", "y": "ワイ", "z": "ゼット"}
+_NUM = r"[-−－]?\d+(?:\.\d+)?"
+def _coord_num(t, first=False):
+    neg = t[0] in "-−－"; d = t.lstrip("-−－")
+    r = _HIRA[d] if d in _HIRA else d
+    if d == "2" and not neg: r = "にー"            # 「に、」が助詞に聞こえないよう伸ばす
+    return ("マイナス" if neg else "") + r
+def yomi_kimari(text):
+    text = re.sub(r"[（(]\s*(" + _NUM + r")\s*[,，、]\s*(" + _NUM + r")\s*[）)]", lambda m: "、" + _coord_num(m.group(1)) + "、" + _coord_num(m.group(2)) + "、", text)  # 座標 (2, 1) → にー、いち
+    text = re.sub(r"([A-Za-z0-9）)])\s*(?:²|\^2)", r"\1の二乗", text)           # x² → xの二乗
+    text = re.sub(r"([A-Za-z0-9）)])\s*(?:³|\^3)", r"\1の三乗", text)
+    text = re.sub(r"(?<![A-Za-z])[A-Za-z]{1,3}(?![A-Za-z])", lambda m: "".join(_LET[c.lower()] for c in m.group(0)), text)   # 式の文字 x・ax → エックス・エーエックス
+    text = re.sub(r"\s*(?:→|⇒|⟹|⟶|->|=>)\s*", "、すると、", text)                              # 矢印 → ⇒
+    text = text.replace("＝", "イコール").replace("=", "イコール")                                   # ＝を飛ばさない
+    text = text.replace("{", "なみかっこ、").replace("｛", "なみかっこ、").replace("}", "、なみかっこ閉じ").replace("｝", "、なみかっこ閉じ")
+    return text
+
+def scene_audio(sc):
+    """その場面の先生の声。本物の録音(授業の音声ファイル audio.*)があればその区間、無ければ先生の行を say(Kyoko) で読んだ機械の声。作った物は 声/ に残して使い回す。"""
+    import hashlib
+    lines = [l["text"] for l in sc["lines"] if l.get("who", "先生") == "先生"]
+    if not lines: return None
+    adir = os.path.join(DATA, sc["lesson_id"])
+    for ext in (".m4a", ".wav", ".mp3"):
+        src = os.path.join(adir, "audio" + ext)
+        if os.path.exists(src):
+            name = f'rec_{hashlib.sha1((sc["scene_id"] + str(os.path.getmtime(src))).encode()).hexdigest()[:12]}.m4a'; dst = os.path.join(VOICE, name)
+            if not os.path.exists(dst):
+                try: subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(sc["t_start"]), "-to", str(sc["t_end"]), "-i", src, "-c:a", "aac", dst], check=True, timeout=60)
+                except Exception: break
+            return "/voice/" + name
+    text = yomikae("。".join(lines)); name = "sc_" + hashlib.sha1(text.encode("utf-8")).hexdigest()[:14] + ".m4a"; dst = os.path.join(VOICE, name)
+    if not os.path.exists(dst):
+        aiff = dst + ".aiff"
+        try:
+            subprocess.run(["say", "-v", "Kyoko", "-o", aiff, text], check=True, timeout=120)
+            subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", aiff, dst + ".tmp.m4a"], check=True, timeout=120)
+            os.replace(dst + ".tmp.m4a", dst); os.remove(aiff)
+        except Exception: return None
+    return "/voice/" + name
+
+def _pregen():
+    for _, d, dirp in load_all():
+        try:
+            for sc in json.load(open(os.path.join(dirp, "scenes.json"), encoding="utf-8")): scene_audio(sc)
+        except Exception: pass
 
 def scene_out(sc):
     """場面1件を /ask の scenes の1件と同じ形で（板書・先生の声つき）。/ask と GET /scene/<id> の共通の出口。"""
     return {"scene_id": sc["scene_id"], "lesson_id": sc["lesson_id"], "t_start": sc["t_start"],
-            "t_end": sc["t_end"], "board_png": None, "audio_url": None,
+            "t_end": sc["t_end"], "board_png": None, "audio_url": (au := scene_audio(sc)), "audio_kind": ("recording" if au and au.startswith("/voice/rec_") else ("ai" if au else None)),
             "見出し": sc.get("見出し"),
-            "koe_moji": [{"t": l["t"], "text": l["text"]} for l in sc["lines"] if l.get("who", "先生") == "先生"],   # 先生の声の文字（画面側チームの頼み）
+            "koe_moji": [{"t": l["t"], "text": l["text"], "hyoji": l.get("表示")} for l in sc["lines"] if l.get("who", "先生") == "先生"],   # 先生の声の文字（画面担当チームの頼み）
             "board_text": final_board(sc["board"]),
             "ipad": ipad_info(sc["lesson_id"], sc["scene_id"])}
 
@@ -352,6 +524,63 @@ def scene_get(scene_id):
     s = next((x for x in sc if x["scene_id"] == scene_id), None)
     return scene_out(s) if s else ({"error": "その場面はありません"}, 404)
 
+def _jsonl_add(name, rec):
+    p = os.path.join(os.path.dirname(DATA), name); os.makedirs(os.path.dirname(p), exist_ok=True)
+    rec = {"日時": time.strftime("%Y-%m-%dT%H:%M:%S"), **rec}
+    with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return p
+
+@app.post("/shiki_kakunin")
+def shiki_kakunin():
+    """聞き取った文の話し言葉を、式に直して見せる（規則だけ・AIなし・速さ優先）。生徒が『この式でOK』を押したら /ask へ text=hyoji で送る。"""
+    import shiki_hyouki
+    d = request.get_json(force=True, silent=True) or {}; t = d.get("text")
+    if not isinstance(t, str) or not t.strip(): return {"error": "text（聞き取った文）がありません"}, 400
+    if len(t) > 2000: return {"error": "text が長すぎます"}, 400
+    import shiki_jissei
+    j = shiki_jissei.naoshi(t)                     # AmiVoiceの実際の返り（X・事情・のにじょう・イコール先頭）を先に。直せない物は元のまま
+    h = j["hyoji"] if j else shiki_hyouki.hyouji(t, [], ai=False)["表示"]
+    out = {"text": t, "hyoji": h, "kawatta": h != t}
+    if j and j.get("範囲"): out["範囲"] = j["範囲"]       # 「Xは0以下3以上」などは式にせず『読めない』と知らせる
+    return out
+
+@app.post("/chigau_kamo")
+def chigau_kamo_post():
+    """生徒の『ちがうかも』一押しを記録するだけ（AIは何も直さない）。先生の画面は GET /chigau_kamo。"""
+    d = request.get_json(force=True, silent=True)
+    if not isinstance(d, dict): return {"error": "JSONの辞書で送ってください"}, 400
+    need = [k for k in ("seito", "question") if not d.get(k)]
+    if need: return {"error": "足りない項目: " + "・".join(need)}, 400
+    rec = {"id": "CK-" + time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:4]}
+    for k in ("seito", "question", "answer_sentences", "scene_ids", "lesson_id", "memo"):
+        if k in d: rec[k] = d[k]
+    if len(json.dumps(rec, ensure_ascii=False)) > 20000: return {"error": "大きすぎます"}, 400
+    _jsonl_add("ちがうかも.jsonl", rec); return {"ok": True, "id": rec["id"]}
+
+def _ck_rows(name):
+    p = os.path.join(os.path.dirname(DATA), name)
+    return [json.loads(l) for l in open(p, encoding="utf-8") if l.strip()] if os.path.exists(p) else []
+
+@app.post("/chigau_kamo/torikeshi")
+def chigau_kamo_torikeshi():
+    """生徒が自分の『ちがうかも』を取り消す。元の行は消さず書き換えず、別ファイルに足すだけ。2回目も ok（最初の時刻を返す）。"""
+    d = request.get_json(force=True, silent=True)
+    if not isinstance(d, dict) or not d.get("id") or not d.get("seito"): return {"error": "id と seito が要ります"}, 400
+    orig = next((r for r in _ck_rows("ちがうかも.jsonl") if r.get("id") == d["id"]), None)
+    if not orig: return {"error": "その id の『ちがうかも』はありません"}, 404
+    if orig.get("seito") != d["seito"]: return {"error": "自分の『ちがうかも』だけ取り消せます"}, 403
+    done = next((r for r in _ck_rows("ちがうかも_取り消し.jsonl") if r.get("id") == d["id"]), None)
+    if done: return {"ok": True, "id": d["id"], "torikeshi_jikoku": done["jikoku"]}
+    j = time.strftime("%Y-%m-%dT%H:%M:%S"); _jsonl_add("ちがうかも_取り消し.jsonl", {"id": d["id"], "seito": d["seito"], "jikoku": j})
+    return {"ok": True, "id": d["id"], "torikeshi_jikoku": j}
+
+@app.get("/chigau_kamo")
+def chigau_kamo_list():
+    rows = _ck_rows("ちがうかも.jsonl"); tk = {r["id"]: r["jikoku"] for r in _ck_rows("ちがうかも_取り消し.jsonl")}
+    for r in rows:
+        if r.get("id") in tk: r["torikeshi"] = True; r["torikeshi_jikoku"] = tk[r["id"]]
+    rows.reverse(); return {"件数": len(rows), "一覧": rows[:int(request.args.get("limit", 200))]}
+
 @app.post("/ask")
 def ask_():
     q = request.get_json(force=True); hint = q.get("lesson_hint")
@@ -359,18 +588,57 @@ def ask_():
     if not q["text"]: return {"error": "text（質問の文）がありません"}, 400
     lessons = load_all()
     if not lessons: return {"error": "授業がまだ登録されていません"}, 409
-    lessons.sort(key=lambda x: (x[1]["lesson_id"] != hint,))     # 今日(hint)を先頭、あとは新しい順（安定ソート）
-    scenes, nb, tag = [], [], {}
-    for rank, (_, d, dirp) in enumerate(lessons):
-        sc = json.load(open(os.path.join(dirp, "scenes.json"), encoding="utf-8"))
-        n = json.load(open(os.path.join(dirp, "notebook.json"), encoding="utf-8"))
-        label = f'{d.get("年", "")}の授業' + ("（今日・先に使う）" if rank == 0 and hint else "")
-        for s in sc: s["lesson_label"] = label
-        scenes += sc; nb += [{**i, "授業": label} for i in n]
+    # 成長する仕組み：その先生の全部の授業から引く（年は印）／お手本＞印なし／使わないは引かない／説明の段／教材のページ・問題番号
+    teacher = q.get("teacher") or q.get("先生") or next(((d.get("teacher_id") or d.get("先生")) for _, d, _ in lessons if d["lesson_id"] == hint), None)
+    try: dan0 = int(q.get("段") or 2)
+    except (TypeError, ValueError): return {"error": "段は整数"}, 400
+    wak = bool(q.get("わからない")); dan = dan0 + 1 if wak else dan0
+    if q.get("kikitori"):            # 生徒が「この式でOK」を押した：元の聞き取りは記録に残すだけ（答えには使わない・text は直した式）
+        try: _jsonl_add("聞き取り.jsonl", {"kikitori": q["kikitori"], "text": q["text"], "seito": q.get("student_id") or q.get("生徒")})
+        except Exception: pass
+    ref = seichou.lookup(q["text"]); pinned = {e["scene_id"] for e in ref["items"]} if ref else set()
+    scenes, nb, chosen, groups = seichou.build_pool(hint, teacher, dan, pinned)
+    if not scenes: return {"error": "引ける授業の場面がありません（全部『使わない』か授業なし）"}, 409
+    if ref:                                      # 索引で当たっても「使わない」で外れた場面は、当たりから外す
+        inpool = {x["scene_id"] for x in scenes}; ref["items"] = [e for e in ref["items"] if e["scene_id"] in inpool]
+        if not ref["items"]: ref["当たり"] = "なし（索引の場面は使わない印）"
+        if len({e["lesson_id"] for e in ref["items"]}) > 1:      # 同じ問題が複数の回に当たる：お手本の場面を先に・同じなら新しい回（データ担当チームの決め）
+            dates = {d["lesson_id"]: str(d.get("日付") or "") for _, d, _ in lessons}; byid = {x["scene_id"]: x for x in scenes}
+            best = min(ref["items"], key=lambda e: (0 if byid[e["scene_id"]].get("印") == "お手本" else 1, tuple(-ord(c) for c in dates.get(e["lesson_id"], ""))))
+            lose = {e["scene_id"] for e in ref["items"] if e["lesson_id"] != best["lesson_id"]}
+            ref["items"] = [e for e in ref["items"] if e["lesson_id"] == best["lesson_id"]]; ref["選んだ回"] = best["lesson_id"]
+            scenes = [x for x in scenes if x["scene_id"] not in lose]; nb = [i for i in nb if any(x not in lose for x in i.get("scene_ids", []))]
+    qtext = q["text"]
+    if ref and ref["items"]:
+        qtext += f'\n（教材の索引：p.{ref["page"]}' + (f'の問{ref["問題"]}' if ref["問題"] else "") + "は場面 " + "・".join(e["scene_id"] for e in ref["items"]) + " で扱っている）"
+    hiku_hits = []
+    if os.environ.get("ARE_HIKU_OFF") != "1":        # 質問の言い方で引く種類を変える・式で一歩カードを引く・図で引く（bunrui.hiku / ita_yomu.hiku_zu）：今の検索と並べて、当たった場面を候補の先頭に入れる
+        try:
+            import bunrui, ita_yomu
+            lids_ = [l for l in bunrui.all_lessons() if any(x.get("lesson_id") == l for x in scenes)]
+            hh = bunrui.hiku(q["text"], lessons=lids_, limit=3) if lids_ else []
+            zz = ita_yomu.hiku_zu(q["text"], lessons=lids_, limit=2) if lids_ else []
+            ids_ = [h["場面"] for h in hh if str(h.get("出どころ", "")).startswith("式で引いた")]     # 候補の先頭に入れるのは、当たりが確かな「式で引いた」物と図だけ（言葉で引いた物は 30問の調整外で 1位9/25・3位15/25＝外れると答えを誤らせるので、先頭には入れず記録だけ残す）
+            for z in zz:       # 図は、その時刻を含む場面へ
+                for x in scenes:
+                    if x.get("lesson_id") == z["授業"] and x["t_start"] <= z["時刻"]["始め"] <= x["t_end"] and x["scene_id"] not in ids_: ids_.append(x["scene_id"])
+            first = [x for x in scenes if x["scene_id"] in ids_]
+            if first:
+                scenes = sorted(scenes, key=lambda x: (ids_.index(x["scene_id"]) if x["scene_id"] in ids_ else 99))
+                qtext += "\n（先生の言葉で引いた候補の場面（外れることもある。根拠は場面の内容で確かめる）：" + "・".join(ids_) + "）"
+            hiku_hits = [{"場面": h["場面"], "出どころ": h["出どころ"], "点": h["点"]} for h in hh] + [{"図": z["図"]} for z in zz]
+        except Exception as e: hiku_hits = [{"error": type(e).__name__ + ": " + str(e)[:100]}]
     cs_, cn_ = cards.answered_materials(); scenes += cs_; nb += cn_      # 先生が質問カードに答えた内容も根拠として引ける
     t0 = time.time(); sid_ = str(q.get("student_id") or "")
     try:
-        res, recs = run(q["text"], scenes, nb)
+        dates_ = {d["lesson_id"]: str(d.get("日付") or "") for _, d, _ in lessons}; cut_ = dates_.get(hint, "")
+        mishuu = {x["scene_id"] for x in scenes if cut_ and dates_.get(x.get("lesson_id"), "") > cut_}       # この生徒の授業の日付より後の授業＝まだ習っていない
+        res, recs = run(qtext, scenes, nb, mishuu)
+        if res.get("割れた文"):             # 門番AI・計算とGPTで割れた文は、先生へのカードにする（答える側は止めない＝裏で作る）
+            def _card(txt=res["割れた文"][0]["text"]):
+                try: cards.make_card(q["text"], scenes, nb, sid_, hint or lessons[0][1]["lesson_id"], None, "門番の判定が割れた文：" + txt[:120])
+                except Exception: pass
+            threading.Thread(target=_card, daemon=True).start()
     except Exception as e:                       # AIの失敗で受け口を落とさない（測定は次の質問へ進める）
         return {"error": "AI呼び出しに失敗: " + str(e)[:200], "sentences": [], "scenes": [], "voice_url": None, "card": None}, 502
     by = {s["scene_id"]: s for s in scenes}
@@ -378,21 +646,92 @@ def ask_():
     for s in res["sentences"]:
         for sid in s.get("scene_ids", []):
             if sid in by and sid not in used: used.append(sid)
-    out_scenes = [scene_out(by[sid]) for sid in used]
+    out_scenes = [dict(scene_out(by[sid]), 授業=by[sid].get("lesson_label"), 印=by[sid].get("印") or None, 段=by[sid].get("段"),
+                       再生={"種類": "声＋板書", "lesson_id": by[sid]["lesson_id"], "t_start": by[sid]["t_start"], "t_end": by[sid]["t_end"]}) for sid in used]
+    used_sc = [by[x] for x in used]
+    for s in res["sentences"]:
+        s0 = by.get((s.get("scene_ids") or [None])[0]) or (by.get(res["sentences"][s["from"]].get("scene_ids", [None])[0]) if isinstance(s.get("from"), int) and s["from"] < len(res["sentences"]) else None)
+        s["授業"] = s0.get("lesson_label") if s0 else None
+        if s.get("kind") == "当てはめ" and not s.get("scene_ids") and isinstance(s.get("from"), int) and s["from"] < len(res["sentences"]):
+            s["scene_ids"] = list(res["sentences"][s["from"]].get("scene_ids") or [])      # 当てはめの文も、元のやり方の文の根拠の場面を持つ
+        mt = re.match(r"(.+?)の授業", s["授業"] or "")
+        if mt:                                   # 文頭の「○○の授業で先生は、」を、根拠にした授業の時期に機械で合わせる（AIが時期を取り違えても直る）
+            s["text"] = re.sub(r"^(?:今年|去年|一昨年|[0-9０-９]+年前)の授業で先生は、", f"{mt.group(1)}の授業で先生は、", s["text"], count=1) if mt.group(1) != "今年" or "授業で先生は、" in s["text"][:12] else s["text"]
+    import shiki_hyouki, monban
+    for s in res["sentences"]:                 # 答えの文を「表示」（式）でも出す＝hyoji（話したままは text）。▶は場面の頭でなく、その文に一番近い先生の一言の時刻から
+        try:
+            sc_ = [by[x] for x in (s.get("scene_ids") or []) if x in by]
+            cands = [b for sc in sc_ for b in monban.board_lines(sc)]
+            s["hyoji"] = shiki_hyouki.hyouji(s["text"], cands)["表示"]
+            if sc_:
+                lid_ = sc_[0]["lesson_id"]
+                if s.get("t") is not None: t_ = s["t"]
+                else:
+                    bl = monban.best_lines(sc_[0], s["text"], 1); t_ = bl[0]["t"] if bl else sc_[0]["t_start"]
+                nxt = [l["t"] for l in sc_[0]["lines"] if l["t"] > t_ and l.get("who", "先生") == "先生"]
+                s["再生"] = {"種類": "声＋板書", "lesson_id": lid_, "t_start": t_, "t_end": (nxt[0] if nxt else sc_[0]["t_end"])}
+        except Exception: pass
+    deeper = seichou.deeper_exists(used_sc, groups, chosen)
+    no_lower = wak and not any((x.get("段") or 0) > dan0 for x in used_sc)
+    if no_lower:                          # 一番下の段でもわからない＝同じ説明をもう一度返さず、先生へのカードにする
+        res["sentences"] = []; res["card"] = None; out_scenes = []; used = []; used_sc = []
     card = res["card"]; hl = hint or (lessons[0][1]["lesson_id"])
     stuck = cards.stuck_place(DATA, hl, sid_, cards.lesson_t(q, DATA, hl))
     if not res["sentences"]:                 # 授業に無い／門番で全部落ちた → 先生への質問カード（雑談は作らない）
-        try: card = cards.make_card(q["text"], scenes, nb, sid_, hl, stuck, "授業に無い" if res["card"] else "門番で落ちた")
+        try: card = cards.make_card(q["text"], scenes, nb, sid_, hl, stuck, "授業に無い" if res["card"] else ("一段下の説明が無い（わからない）" if no_lower else "門番で落ちた"))
         except Exception as e: card = {"種類": "授業に無い", "送った先": "先生", "質問": q["text"], "作れなかった理由": type(e).__name__}
-    cards.log_ask(sid_, hl, q["text"], "答えた" if res["sentences"] else ("雑談" if (card or {}).get("種類") == "雑談" else "カード"), (card or {}).get("id"), stuck)
+    cards.log_ask(sid_, hl, q["text"], "答えた" if res["sentences"] else ("雑談" if (card or {}).get("種類") == "雑談" else "カード"), (card or {}).get("id"), stuck,
+                  extra={"scenes": used, "段": dan, "わからない": wak, "一段下はない": bool(no_lower), "教材": ({"page": ref["page"], "問題": ref["問題"], "当たり": ref["当たり"]} if ref else None), "先生": teacher})
     voice_url = say("。".join(s["text"] for s in res["sentences"])) if res["sentences"] else None
     return {"sentences": [{k: v for k, v in s.items() if k != "gate"} for s in res["sentences"]],
             "scenes": out_scenes, "voice_url": voice_url, "card": card,
-            "dropped": len(res["dropped"]), "stats": res["stats"], "sec": round(time.time() - t0, 1)}
+            "dropped": len(res["dropped"]), "stats": res["stats"], "引いた候補": hiku_hits, "sec": round(time.time() - t0, 1),
+            "段": dan, "一段下がある": bool(deeper), "一段下はない": bool(no_lower),
+            "いつの授業": list(dict.fromkeys(x.get("lesson_label") for x in used_sc if x.get("lesson_label"))),
+            "教材": ({"page": ref["page"], "問題": ref["問題"], "当たり": ref["当たり"], "場面": [e["scene_id"] for e in ref["items"]]} if ref else None)}
+
+@app.post("/monban/shiraberu")
+def monban_shiraberu():
+    """門番だけを試す口（試験帳・測定用）：{質問, sentences:[{text,kind,scene_ids,from}], lesson_hint, 先生, 段, mode:"old"|"new", codex:true|false}。答えるAIは呼ばない。"""
+    import pipeline, monban
+    q = request.get_json(force=True, silent=True) or {}; sents = q.get("sentences")
+    if not isinstance(sents, list) or not sents or not all(isinstance(x, dict) and isinstance(x.get("text"), str) for x in sents): return {"error": "sentences（text と kind と scene_ids を持つ文の並び）が要ります"}, 400
+    lessons = load_all(); hint = q.get("lesson_hint")
+    teacher = q.get("先生") or q.get("teacher") or next(((d.get("teacher_id") or d.get("先生")) for _, d, _ in lessons if d["lesson_id"] == hint), None)
+    scenes, nb, _c, _g = seichou.build_pool(hint, teacher, int(q.get("段") or 2), set())
+    dates_ = {d["lesson_id"]: str(d.get("日付") or "") for _, d, _ in lessons}; cut_ = dates_.get(hint, "")
+    mishuu = {x["scene_id"] for x in scenes if cut_ and dates_.get(x.get("lesson_id"), "") > cut_}
+    old = q.get("mode") == "old"; t0 = time.time()
+    ans = {"sentences": [dict(x, kind=x.get("kind") or "やり方") for x in sents]}
+    try: r = pipeline.judged(ans, scenes, nb, q.get("質問") or "", mishuu, old, q.get("codex") is not False)["_result"]
+    except Exception as e: return {"error": "門番が失敗: " + str(e)[:200]}, 502
+    return {"通した": [x["text"] for x in r["sentences"]], "落とした": [{"text": d["text"], "by": d["dropped_by"], "reason": d.get("reason")} for d in r["dropped"]],
+            "差し替え": [x["text"] for x in r["sentences"] if x.get("差し替え")], "stats": r["stats"], "sec": round(time.time() - t0, 1)}
+
+@app.get("/naoshi")
+def naoshi_list_all():
+    """先生の画面に並べる「AIが直した所」（印つき・元と理由つき）。?lesson_id= で1つの授業だけ。"""
+    import ita_yomu, bunrui; bunrui.DATA = DATA
+    out = []
+    for lid in ([request.args["lesson_id"]] if request.args.get("lesson_id") else sorted(os.listdir(DATA))):
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", lid) or not os.path.exists(os.path.join(DATA, lid, "naoshi_ai.json")): continue
+        try: out += ita_yomu.naoshi_list(lid)
+        except Exception: pass
+    return {"件数": len(out), "一覧": out}
+
+@app.post("/naoshi/<path:nid>/modosu")
+def naoshi_modosu(nid):
+    """1タップで元に戻す（元の声・元の板書へ）。戻した判断は先生のクセ帳に入る。"""
+    import ita_yomu, bunrui; bunrui.DATA = DATA
+    lid = nid.split("/")[0]
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", lid): return {"error": "idの形が違います"}, 400
+    d = request.get_json(force=True, silent=True) or {}
+    try: r = ita_yomu.modosu(lid, nid, d.get("by") or "先生")
+    except Exception as e: return {"error": "戻せませんでした: " + type(e).__name__ + " " + str(e)[:120]}, 500
+    return ({"ok": True, "戻した": r}, 200) if r else ({"error": "その直しは無いか、もう戻してあります"}, 404)
 
 if __name__ == "__main__":
     import threading
-    test_port = os.environ.get("ARE_PORT")   # 試験用の別サーバー（127.0.0.1だけ）
-    if test_port:
-        app.run(host="127.0.0.1", port=int(test_port), threaded=True); raise SystemExit
-    app.run(host="127.0.0.1", port=8741, threaded=True)
+    if shutil.which("say"): threading.Thread(target=_pregen, daemon=True).start()   # 声の作り置き（Macの say がある時だけ）
+    port = int(os.environ.get("ARE_PORT") or 8741)
+    app.run(host="127.0.0.1", port=port, threaded=True)      # 自分のPCの中だけ（127.0.0.1）

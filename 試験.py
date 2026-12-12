@@ -2,6 +2,7 @@
 """1本で回す試験。  python3 試験.py [--質問数 N] [--声は保存済みで]
   ① 奥のサーバーを一時の場所で起こし、今年・去年の台本を登録して、30問を /ask に通して数字を出す
      （根拠の無い文・門番が落とした文・まだ無いと言えた数・探し落とし・当てはめの正解）
+  ③ 部品の試験（試験_部品.py：式に戻す・クセ帳・一歩カード・質問の種類で探す・門番・板書を読む係・AIが直す・ちがうかも・長い授業）。鍵なし・架空データ
   ② 授業2分の合成音を声→文字にして、台本と比べる（読み直しの層の前・後）。
      AMIVOICE_APPKEY があれば AmiVoice へ120秒を1回だけ送る。無ければ 見本データ/保存済みの返し を使う（送信なし）。
 AIの口（ANTHROPIC_API_KEY / claude / 試し口）は ai.py が選ぶ。試し口のときの①の数字は『AIの答えの質』ではなく配線の確認。"""
@@ -50,4 +51,7 @@ else:
 print("\n■ ② 授業2分（先生の合成音・台本と比較）:", src)
 print(f"文字の一致率  層なし {ratio(refraw, raw)}  →  読み直しの層あり {ratio(reffix, fixed)}   (台本にも同じ層をかけて比べる)")
 print("式が記号になった数(層で直した箇所):", sum(yomi.fix(t)["記号化"] for t in [raw]))
+# ③ 部品の試験（鍵なし・AIなし・架空データ）：記事の山場ごとに、その部品が動いていることを1つずつ
+r3 = subprocess.run([sys.executable, os.path.join(H, "試験_部品.py")], env=dict(os.environ, PYTHONIOENCODING="utf-8"))
 print("\n終わり。サーバーの記録:", os.path.join(tmp, "server.log"))
+sys.exit(r3.returncode)

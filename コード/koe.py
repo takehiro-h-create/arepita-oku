@@ -8,7 +8,7 @@ import json, os, subprocess, uuid, urllib.parse, urllib.request, urllib.error
 from flask import Blueprint, request, jsonify
 
 bp = Blueprint("koe", __name__)
-URL = "https://acp-api.amivoice.com/v1/nolog/recognize"   # 記録を残さない入口（同期）
+URL = os.environ.get("ARE_AMIVOICE_URL") or "https://acp-api.amivoice.com/v1/nolog/recognize"   # 記録を残さない入口（同期）
 MAX_BYTES = 16 * 1024 * 1024
 
 def _appkey():
@@ -23,8 +23,11 @@ def _multipart(fields, fname, data):
             f'Content-Type: application/octet-stream\r\n\r\n').encode() + data + f"\r\n--{b}--\r\n".encode()
     return out, f"multipart/form-data; boundary={b}"
 
-def _post(key, audio, words, diarize=False):
+def _post(key, audio, words, diarize=False, teacher=""):
     """AmiVoiceへ送って生の返事(JSON)を返す。"""
+    try:
+        import kikichigai; words = kikichigai.merge_words(words, teacher)      # その先生のクセ帳の「正しい語」を足す（先生が分かる口だけ）
+    except Exception: pass
     d = "grammarFileNames=-a-general"
     if words: d += " profileWords=" + urllib.parse.quote(words, safe="")   # 公式の例どおり、値は%エンコード（空白=%20・|=%7C・日本語はUTF-8）
     if diarize: d += " segmenterProperties=useDiarizer=1"      # 話者分離（同期HTTP）。公式: speaker-diarization
@@ -38,8 +41,8 @@ def error_of(j):
     if code or (not j.get("text") and msg): return msg or ("AmiVoiceのエラー code=" + code)
     return None
 
-def _real(key, audio, words):
-    j = _post(key, audio, words)
+def _real(key, audio, words, teacher=""):
+    j = _post(key, audio, words, teacher=teacher)
     e = error_of(j)
     if e: return {"error": e, "mock": False}
     ws = []
@@ -50,12 +53,9 @@ def _real(key, audio, words):
     if os.environ.get("ARE_YOMI", "1") == "1":              # 読み直しの層（式の記号に直す）。元の文字も残す
         import yomi
         y = yomi.fix(out["text"], ws); out.update({"text": y["text"], "text_raw": y["text_raw"], "読み直し": y["applied"], "記号化": y["記号化"]})
+        import kikichigai; t2, kk = kikichigai.fix(out["text"], teacher)
+        if kk: out.update({"text": t2, "聞き違い帳": kk})
     return out
-
-def _u(s):
-    """curlなどが日本語をそのままURLに書くと latin-1 として読まれるので、UTF-8に直す（ブラウザの%エンコードなら無変更）。"""
-    try: return s.encode("latin-1").decode("utf-8")
-    except Exception: return s
 
 @bp.route("/koe", methods=["POST"])
 @bp.route("/koe", methods=["OPTIONS"])
@@ -64,10 +64,10 @@ def koe():
     if request.mimetype == "multipart/form-data":
         f = request.files.get("audio"); audio = f.read() if f else b""
         words = request.form.get("profileWords", request.args.get("profileWords", ""))
-        mode = _u(request.form.get("mode", request.args.get("mode", "質問")))
+        mode = request.form.get("mode", request.args.get("mode", "質問")); teacher = request.form.get("teacher", request.args.get("teacher", ""))
     else:   # 本体がそのまま音声（フォームとして読まない）
         audio = request.get_data()
-        words = _u(request.args.get("profileWords", "")); mode = _u(request.args.get("mode", "質問"))
+        words = request.args.get("profileWords", ""); mode = request.args.get("mode", "質問"); teacher = request.args.get("teacher", "")
     if not audio: return jsonify({"error": "音声が空です"}), 400
     if len(audio) > MAX_BYTES: return jsonify({"error": "音声が大きすぎます(16MBまで)"}), 413
     key = _appkey()
@@ -79,10 +79,9 @@ def koe():
         tf = tempfile.NamedTemporaryFile(suffix=".bin"); tf.write(audio); tf.flush()
         try: dur = jugyo_koe.duration(tf.name)
         except Exception: dur = 0.0
-        month = os.environ.get("ARE_AMIVOICE_MONTH", "3300")
-        if jugyo_koe.ledger().get("amivoice_sec", 0) + dur > float(month):
-            return jsonify({"error": f"AmiVoiceの月の無料枠の手前({month}秒)に来たので送りません", "mock": False}), 429
-        r = _real(key, audio, words)
+        try: jugyo_koe.check_cap(dur)
+        except RuntimeError as ce: return jsonify({"error": str(ce), "mock": False}), 429
+        r = _real(key, audio, words, teacher)
         jugyo_koe.ledger_add(dur)
         return (jsonify(r), 502) if "error" in r else jsonify(r)
     except Exception as e:

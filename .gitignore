@@ -5,3 +5,8 @@ __pycache__/
 データ/
 測定/
 声/
+控え/
+呼び出し記録.jsonl
+.env
+*.key
+測定回数.json

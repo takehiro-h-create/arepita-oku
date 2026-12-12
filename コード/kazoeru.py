@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """門番の数え方：試験の質問を /ask に通し、数字を出す。
 使い方: python3 kazoeru.py 質問.json --kotoshi L-今年ID [--kyonen L-去年ID] [--hint L-今日ID] [--n 件数]
-質問.json（授業の台本づくりの担当チームの形に合わせて読む。鍵の名前は下の get で幾つか許す）:
+質問.json（データ担当チームの形に合わせて読む。鍵の名前は下の get で幾つか許す）:
   {"質問":[{"番号":1,"質問":"...","種類":"授業にある|授業に無い","年":"今年|去年",
             "根拠":[{"行ID":"K03","場面番号":2}], "当てはめ":false, "入れてはいけない":["..."]}]}
 出す数字（設計書4章）:
@@ -36,6 +36,8 @@ def main():
     a = ap.parse_args()
     cnt_path = os.path.join(ROOT, "測定回数.json"); today = datetime.date.today().isoformat()
     cnt = json.load(open(cnt_path)) if os.path.exists(cnt_path) else {}
+    if False:   # 12/10 23:35 開発者の指示→司令塔：1日2周の上限は外した（回数の記録だけ続ける）
+        print("止め：今日は30問の測定を2周済み（開発者12/10 23:27の条件）。司令塔へ。"); sys.exit(2)
     Q = json.load(open(a.file, encoding="utf-8")); Q = Q["質問"] if isinstance(Q, dict) else Q
     if a.n: Q = Q[:a.n]
     life = {"今年": a.kotoshi, "去年": a.kyonen}

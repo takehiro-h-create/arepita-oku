@@ -16,8 +16,23 @@ def ledger():
     try: return json.load(open(LEDGER, encoding="utf-8"))
     except Exception: return {}
 
+FREE_SEC = float(os.environ.get("ARE_AMIVOICE_FREE_SEC", "3600")); YEN_PER_SEC = float(os.environ.get("ARE_AMIVOICE_YEN_PER_SEC", "0.05"))
+YEN_MAX = float(os.environ.get("ARE_AMIVOICE_YEN_MAX", "10000")); YEN_MARGIN = 0.98        # 1万円の手前（98%）で止める
+
+def yen_of(sec): return round(max(0.0, sec - FREE_SEC) * YEN_PER_SEC, 1)
+
+def check_cap(add_sec, max_total_sec=None):
+    """送る前の止め：無料の3600秒を超えた分を 1秒0.05円で数え、1万円の手前で止める。ARE_AMIVOICE_MAX（秒）が環境に有れば、それも守る（試験用）。"""
+    used = ledger().get("amivoice_sec", 0)
+    cap_s = float(os.environ.get("ARE_AMIVOICE_MAX", "1e12"))
+    if used + add_sec > cap_s:
+        raise RuntimeError(f"AmiVoiceに送る秒数の上限({cap_s:.0f}秒)を超えるので送りません(いま積算{used:.0f}秒+今回{add_sec:.0f}秒)")
+    if yen_of(used + add_sec) > YEN_MAX * YEN_MARGIN:
+        raise RuntimeError(f"AmiVoiceの金額の止め：送ると約{yen_of(used + add_sec):.0f}円（上限{YEN_MAX:.0f}円の{YEN_MARGIN*100:.0f}%＝{YEN_MAX*YEN_MARGIN:.0f}円の手前）になるので送りません(いま積算{used:.0f}秒＝{yen_of(used):.0f}円＋今回{add_sec:.0f}秒)")
+
 def ledger_add(sec, key="amivoice_sec"):
     d = ledger(); d[key] = round(d.get(key, 0) + sec, 1)
+    if key == "amivoice_sec": d["amivoice_円"] = yen_of(d[key]); d["amivoice_円の数え方"] = f"無料{FREE_SEC:.0f}秒を超えた分×{YEN_PER_SEC}円/秒・上限{YEN_MAX:.0f}円の{YEN_MARGIN*100:.0f}%手前で止める"
     day = datetime.date.today().isoformat(); d.setdefault(key + "_日別", {})[day] = round(d.get(key + "_日別", {}).get(day, 0) + sec, 1)
     json.dump(d, open(LEDGER, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
@@ -37,30 +52,41 @@ def cut_points(wav, total):
         out.append((t0, cut)); t0 = cut
     out.append((t0, total)); return out
 
-def transcribe(audio_path, key, words="", max_total_sec=float(os.environ.get("ARE_AMIVOICE_MAX","2400"))):
+def transcribe(audio_path, key, words="", max_total_sec=float(os.environ.get("ARE_AMIVOICE_MAX","1e12")), teacher="", src=None, board=None, notebook=None):
     """戻り: (発話の列[{t_start,t_end,text,words}], 送った秒数)"""
     tmp = tempfile.mkdtemp(); wav = os.path.join(tmp, "a.wav"); to_wav(audio_path, wav)
     total = duration(wav)
-    if ledger().get("amivoice_sec", 0) + total > max_total_sec:
-        raise RuntimeError(f"AmiVoiceに送る秒数の上限({max_total_sec:.0f}秒)を超えるので送りません(いま積算{ledger().get('amivoice_sec',0):.0f}秒+今回{total:.0f}秒)")
+    check_cap(total)
     utts, sent = [], 0.0
     for i, (a, b) in enumerate(cut_points(wav, total)):
         piece = os.path.join(tmp, f"p{i}.wav")
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{a:.3f}", "-to", f"{b:.3f}", "-i", wav, piece], check=True)
         data = open(piece, "rb").read()
-        j = koe._post(key, data, words); sent += b - a; ledger_add(b - a)
+        j = koe._post(key, data, words, teacher=teacher); sent += b - a; ledger_add(b - a)
         e = koe.error_of(j)
+        if e and str(j.get("code") or "") == "o" and "confidence" in str(j.get("message") or ""):
+            continue                      # この区間は声が聞き取れなかった（ほぼ無音など・AmiVoiceが「確かさが足りず棄てた」）＝空の区間として飛ばす。授業全体は止めない
         if e: raise RuntimeError("AmiVoiceのエラー: " + e)
         for res in j.get("results", []):
             toks = res.get("tokens", [])
             if not toks or not res.get("text"): continue
             utts.append({"t_start": a + toks[0].get("starttime", 0) / 1000, "t_end": a + toks[-1].get("endtime", 0) / 1000,
-                         "text": res["text"], "words": [{"w": t.get("written"), "r": t.get("spoken"), "t_start": a + t.get("starttime", 0) / 1000, "t_end": a + t.get("endtime", 0) / 1000} for t in toks]})
-    return split_utts(utts), sent
+                         "text": res["text"], "words": [{"w": t.get("written"), "r": t.get("spoken"), "c": t.get("confidence"), "t_start": a + t.get("starttime", 0) / 1000, "t_end": a + t.get("endtime", 0) / 1000} for t in toks]})
+    return _kosei(split_utts(utts), teacher, src, board, notebook), sent
+
+def _kosei(utts, teacher, src, board, notebook):
+    """先生が分かる声だけ：その先生のクセ帳＋AI校正係で直す。失敗しても文字起こしは止めない（直さずに返す）。"""
+    if not teacher: return utts
+    import kikichigai
+    try:
+        import kosei; utts, _rep = kosei.proofread(utts, teacher, board, notebook, src)
+        return utts
+    except Exception:
+        return kikichigai.fix_utts(utts, teacher)
 
 DIARIZE_MAX_SEC = 500.0   # 同期HTTPは16MiBまで＝16kHzモノラルで約520秒。話者ラベルはリクエストごとに独立なので、話者分離は1回で送れる長さに限る
 
-def transcribe_diarized(audio_path, key, words="", max_total_sec=float(os.environ.get("ARE_AMIVOICE_MAX", "2400"))):
+def transcribe_diarized(audio_path, key, words="", max_total_sec=float(os.environ.get("ARE_AMIVOICE_MAX", "1e12")), teacher="", src=None, board=None, notebook=None):
     """話者分離つき(同期HTTP・1回で送る)。戻り: (発話の列[{t_start,t_end,text,words,label}], 送った秒数)。
     ARE_DIARIZE_FAKE=返しのJSONのパス があれば、AmiVoiceへ送らずその返しを使う(配線の試験用・0秒)。"""
     tmp = tempfile.mkdtemp(); wav = os.path.join(tmp, "a.wav"); to_wav(audio_path, wav); total = duration(wav)
@@ -68,9 +94,8 @@ def transcribe_diarized(audio_path, key, words="", max_total_sec=float(os.enviro
     fake = os.environ.get("ARE_DIARIZE_FAKE")
     if fake: j = json.load(open(fake, encoding="utf-8")); sent = 0.0
     else:
-        if ledger().get("amivoice_sec", 0) + total > max_total_sec:
-            raise RuntimeError(f"AmiVoiceに送る秒数の上限({max_total_sec:.0f}秒)を超えるので送りません(いま積算{ledger().get('amivoice_sec',0):.0f}秒+今回{total:.0f}秒)")
-        j = koe._post(key, open(wav, "rb").read(), words, diarize=True); sent = total; ledger_add(total)
+        check_cap(total)
+        j = koe._post(key, open(wav, "rb").read(), words, diarize=True, teacher=teacher); sent = total; ledger_add(total)
         e = koe.error_of(j)
         if e: raise RuntimeError("AmiVoiceのエラー: " + e)
     utts = []
@@ -83,9 +108,9 @@ def transcribe_diarized(audio_path, key, words="", max_total_sec=float(os.enviro
         if cur: utts.append((lab, cur))
     out = []
     for lab, ts in utts:
-        ws = [{"w": t.get("written"), "r": t.get("spoken"), "t_start": t.get("starttime", 0) / 1000, "t_end": t.get("endtime", 0) / 1000} for t in ts]
+        ws = [{"w": t.get("written"), "r": t.get("spoken"), "c": t.get("confidence"), "t_start": t.get("starttime", 0) / 1000, "t_end": t.get("endtime", 0) / 1000} for t in ts]
         for u in split_utts([{"words": ws}]): u["label"] = lab; out.append(u)
-    return out, sent
+    return _kosei(out, teacher, src, board, notebook), sent
 
 def assign_roles(utts):
     """仮の決め方：一番長く話したラベル＝先生。ほかは話し始めた順に 生徒1・生徒2…（名前は声から特定しない）。"""
@@ -121,7 +146,7 @@ LEAD = re.compile(r"^(最初は|次は|では|それでは)")      # 話の切�
 def mmss(t): return f"{int(t)//60}:{int(t)%60:02d}"
 
 def to_script(utts, lesson_id, nen, teacher, end_t=None, gap_cut=15.0):
-    """発話の列 → 台本の形（行・場面）。板書は音声からは取れない(空)。
+    """発話の列 → データ担当チームの台本の形（行・場面）。板書は音声からは取れない(空)。
     場面の切り方(AIなし)：行の頭12文字以内に『例N』／行頭が『最初は・次は・では・それでは』なら新しい場面／発話の間が gap_cut(15)秒以上でも新しい場面。"""
     lines, scenes, cur = [], [], None
     for i, u in enumerate(utts):
