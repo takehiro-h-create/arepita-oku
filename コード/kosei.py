@@ -1,4 +1,4 @@
-"""AI校正係：先生ごとに育つ、数学専門の聞き違い直し（12/11 19:10 開発者の考え）。
+"""AI校正係：先生ごとに育つ、数学専門の聞き違い直し（12/11 19:10 林さんの考え）。
  5段：①疑わしい所を見つける（AmiVoiceの単語ごとの確からしさ＜0.8、または その先生のクセ帳にある語。どちらも数学の文脈の近くだけ）
       ②AI校正（ai.py＝claude -p）：前後の文・その時刻の板書と教材・教え帳・数学の言葉の一覧・その先生のクセ帳を渡し、数学の言葉と式だけ「合っているか／違うなら正しくは」を考えさせる。数学以外は一字も触らせない
       ③門番：括弧の釣り合い・直した語が板書/教え帳/一覧/クセ帳のどれかに在るか・元の語がその場所にあるか。通らなければ確からしさを「中」に落とす
@@ -104,7 +104,7 @@ def _nth_replace(text, old, new, nth):
         if pos < 0: return None
     return text[:pos] + new + text[pos + len(old):]
 
-def proofread(utts, teacher, board=None, notebook=None, src=None, call_ai=True, thr=THRESH, label="AI校正"):
+def proofread(utts, teacher, board=None, notebook=None, src=None, call_ai=True, thr=THRESH, label="AI校正", words_too=False):
     """発話の列（words に w, c=確からしさ が付いていること）を校正して返す。戻り：(utts, 報告)。報告＝{items:[…], 聞く:[…], 自動:n, ai呼び出し:n}"""
     rep = {"items": [], "自動": 0, "聞く": 0, "見送り": 0, "疑わしい所": 0, "ai呼び出し": 0}
     if os.environ.get("ARE_KOSEI") == "0" or not teacher: return utts, rep
@@ -170,10 +170,39 @@ def proofread(utts, teacher, board=None, notebook=None, src=None, call_ai=True, 
             nt = _nth_replace(text, j["元"], j["直"], j["nth"])
             if nt is not None: text = nt; done.append({"元": j["元"], "直": j["直"], "理由": j.get("理由"), "出": j.get("出")})
         if done: u["text_raw"] = u.get("text_raw") or u["text"]; u["text"] = text; u["校正"] = done
+        if words_too:
+            for j in auto: _edit_words(u["words"], j["a"], j["b"], j["直"])
     return utts, rep
 
+def _edit_words(ws, a, b, new):
+    """直した所を単語の列にも反映（あとから回す道は単語から読む）。元の語は w_raw・元の確からしさは c_raw に残す。"""
+    if not (0 <= a <= b < len(ws)) or ws[a].get("w_raw") is not None: return
+    ws[a]["w_raw"] = "".join((w.get("w") or "") for w in ws[a:b + 1]); ws[a]["c_raw"] = ws[a].get("c"); ws[a]["w"] = new; ws[a]["c"] = 1.0
+    for i in range(a + 1, b + 1): ws[i]["w_raw"] = ws[i].get("w"); ws[i]["w"] = "_"
+
+def atokara(utts, teacher, frames, out, src=None):
+    """あとから回す道の校正（林さん13:11の形）。取り込み時に先生が空だった授業でも、先生が付いたあとのここで走る。
+    板書つき（その時刻の板書の枠の文字）・疑わしい所＝確からしさ<0.8＋その先生のクセ帳の語。高＝自動で直す・中低＝先生に聞く（確認待ち）・元の文字は残す。
+    out/校正.json に結果を保存し、同じ先生で2回目以降はAIを呼ばず保存した物を使う（二重に走らない）。戻り：(直した単語の列, 報告)"""
+    import copy
+    if os.environ.get("ARE_KOSEI") == "0": return utts, {"状態": "止めてある（ARE_KOSEI=0）"}
+    if not teacher: return utts, {"状態": "走らせていない：先生が空です（先生の名前を付けると走ります）"}
+    p = os.path.join(out, "校正.json"); old = None
+    try: old = json.load(open(p, encoding="utf-8"))
+    except Exception: pass
+    if old and old.get("先生") == teacher and not old.get("ai失敗"): r = old; st = "保存した物を使った（二重に走らない）"
+    else:
+        board = {"events": [{"t": f["t"], "t_end": f.get("t_end", f["t"]), "text": f.get("text")} for f in frames if f.get("t") is not None]}
+        _u, r0 = proofread(copy.deepcopy(utts), teacher, board, None, src, call_ai=True)
+        r = {"先生": teacher, "at": time.strftime("%Y-%m-%dT%H:%M:%S"), **{k: v for k, v in r0.items() if k != "items"}, "items": r0["items"]}
+        os.makedirs(out, exist_ok=True); json.dump(r, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1); st = "走った"
+    new = copy.deepcopy(utts)
+    for it in r["items"]:
+        if it.get("処理") == "自動で直した" and it.get("ui") is not None: _edit_words(new[it["ui"]]["words"], it["a"], it["b"], it["直"])
+    return new, {"状態": st, "疑わしい所": r.get("疑わしい所"), "自動で直した": r.get("自動"), "先生に聞く": r.get("聞く"), "見送り": r.get("見送り"), "ai失敗": r.get("ai失敗", False)}
+
 def _pub(j, u):
-    return {"元": j["元"], "直": j.get("直"), "理由": j.get("理由"), "確": j.get("確"), "処理": j.get("処理") or j.get("判定"), "出": j.get("出"), "門番": j.get("門番"), "時刻": round(u["t_start"], 1), "文": u["text"]}
+    return {"ui": j.get("ui"), "a": j.get("a"), "b": j.get("b"), "元": j["元"], "直": j.get("直"), "理由": j.get("理由"), "確": j.get("確"), "処理": j.get("処理") or j.get("判定"), "出": j.get("出"), "門番": j.get("門番"), "時刻": round(u["t_start"], 1), "文": u["text"]}
 
 def _pfile(teacher): return KK.path(teacher)[:-5] + "_確認待ち.json"
 def _pend(teacher, j, u, src):
@@ -183,6 +212,8 @@ def _pend(teacher, j, u, src):
         try: L = json.load(open(p, encoding="utf-8"))
         except Exception: L = []
         if any(x["id"] == pid for x in L): return
+        sid_ = lambda z: (z or {}).get("id") if isinstance(z, dict) else z
+        if any(x.get("元") == j["元"] and str(x.get("文", ""))[:40] == u["text"][:40] and (sid_(x.get("出どころ")) == sid_(src) or not x.get("出どころ") or not src) for x in L): return    # 回し直すと AI の「直」の案が変わって別のidになり、同じ語が2回並んでいた(12/14)。同じ授業・同じ語・同じ文なら、前の問いを残して足さない
         L.append({"id": pid, "先生": teacher, "元": j["元"], "直": j["直"], "理由": j.get("理由"), "確": j["確"], "文": u["text"], "時刻": round(u["t_start"], 1),
                   "出どころ": src, "状態": "未回答", "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
         os.makedirs(os.path.dirname(p), exist_ok=True); json.dump(L, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
